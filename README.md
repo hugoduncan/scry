@@ -214,6 +214,15 @@ Default detail depends on how narrowly the run is targeted:
 
 Use `:result-format` to override the returned keys and inclusions for each scope. See the [`scry.core/run` reference](doc/API.md#scry.core/run) for the complete result shape, scope rules, and formatting options.
 
+### How exceptions are rendered
+
+Test values can be huge, cyclic, or impossible to print, so scry never prints them without limits:
+
+- Only `:error` assertions get a `:stacktrace` string. Passing `(is (thrown? ...))` assertions and `:fail` events keep the exception as `:actual` but render no stacktrace.
+- `:stacktrace` follows the `printStackTrace` layout, with class, message, frames, `Caused by:` and `Suppressed:` sections. It prints `ex-data` with `*print-length*` 20 and `*print-level*` 6, caps frames, nested exceptions, and total length, and marks what it cut.
+- When a value's printing throws or overflows the stack, scry writes an `#<unprintable CLASS: ERROR-CLASS>` placeholder and keeps the class, message, and frames. If the thread holds a leaked `print-method` lock, which a `StackOverflowError` inside Clojure's printer can cause, scry skips printing and writes `#<unrendered ...>` rather than deadlocking.
+- `report-string` prints `:expected` and `:actual` with the same limits, and `.scry-results/*.edn` files use bounded, cycle-safe serialization.
+
 ## Reference
 
 - [`scry.core` API](doc/API.md#scry.core) — in-process runner and inspection helpers

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed scry hanging forever or throwing `StackOverflowError` while rendering results for exceptions with large, cyclic, or unprintable `ex-data`. Rendering used to print each exception through `Throwable.toString`, which printed the entire `ex-data` with no limits. A stack overflow inside Clojure's printer could also leak a `print-method` lock and deadlock the next print on that thread. `:stacktrace` strings now print `ex-data` with `*print-length*` 20 and `*print-level*` 6, cap frames, nested exceptions, and total length, and never throw. Values whose printing fails render as `#<unprintable ...>` placeholders. When a leaked `print-method` lock is detected, scry skips printing instead of deadlocking. `report-string` prints `:expected`/`:actual` with the same limits.
+- `:stacktrace` is now added only to `:error` assertions, as documented. Passing `(is (thrown? ...))` assertions and `:fail` events no longer render a stacktrace. This applies to both the `clojure.test` runner and the Kaocha adapter.
+
 ## [0.1.61] - 2026-09-14
 
 - CLI failure artifacts now publish synchronously and atomically as each concrete failing or erroring var completes, in both core and optional Kaocha modes. Final `.edn` names are never exposed until complete; temporary files are internal and ignored by consumers.

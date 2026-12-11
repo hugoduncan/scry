@@ -11,7 +11,7 @@
    [clojure.string :as str]
    [clojure.test :as test])
   (:import
-   [java.io StringWriter Writer]))
+   [java.io Writer]))
 
 ;;; Context and state
 
@@ -317,20 +317,237 @@
                           (assoc :output-owner previous-owner)
                           (flush-provisional-entry v)))))))
 
-;;; Assertion extraction
+;;; Bounded rendering of test-supplied values
+;;
+;; Test values (assertion :expected/:actual, exception ex-data) are arbitrary
+;; user data: huge, cyclic (atoms containing themselves), or with print-methods
+;; that throw. `Throwable.toString` on an ExceptionInfo prints its whole ex-data
+;; with no limits, which can overflow the stack or produce megabytes of text.
+;; A StackOverflowError inside `MultiFn.findAndCacheBestMethod` can also leak a
+;; read hold on `print-method`'s lock; the next print of an uncached dispatch
+;; type on that thread then deadlocks forever (a read hold cannot be upgraded
+;; to the write lock). Everything scry renders to text therefore goes through
+;; `render-value`, which is bounded, never throws, and refuses to print when the
+;; current thread holds a leaked print-method read lock.
 
-(defn- stacktrace-str
-  "Render a Throwable (with causes) to a string for later inspection."
+(def render-limits
+  "Limits applied whenever scry renders test-supplied values to text.
+
+   :print-length          bound for `*print-length*`
+   :print-level           bound for `*print-level*`
+   :max-value-chars       maximum characters for one rendered value
+   :max-stack-frames      maximum frames rendered per throwable
+   :max-throwables        maximum throwables (causes + suppressed) rendered
+   :max-stacktrace-chars  maximum characters for a rendered stacktrace"
+  {:print-length 20
+   :print-level 6
+   :max-value-chars 4000
+   :max-stack-frames 100
+   :max-throwables 8
+   :max-stacktrace-chars 20000})
+
+(def ^:private print-method-lock
+  (delay
+    (try
+      (let [field (.getDeclaredField clojure.lang.MultiFn "rw")]
+        (.setAccessible field true)
+        (.get field print-method))
+      (catch Throwable _ nil))))
+
+(defn print-lock-poisoned?
+  "True when the current thread holds a read lock on `print-method`.
+
+   Clojure only holds that lock transiently inside method lookup, so a hold
+   observed from scry's code is a leak (typically from a StackOverflowError
+   thrown mid-lookup). Printing an uncached dispatch type would then deadlock
+   the thread, so callers must not print. Returns false when the lock cannot be
+   inspected."
+  []
+  (let [lock @print-method-lock]
+    (boolean
+     (when (instance? java.util.concurrent.locks.ReentrantReadWriteLock lock)
+       (pos? (.getReadHoldCount ^java.util.concurrent.locks.ReentrantReadWriteLock lock))))))
+
+(defn- class-name
+  [x]
+  (if (nil? x) "nil" (.getName (class x))))
+
+(def ^:private render-limit-reached
+  (Object.))
+
+(defn- limited-writer
+  "A Writer appending to `sb` that throws once `limit` characters are exceeded,
+   aborting the print early instead of materializing unbounded output."
+  ^Writer [^StringBuilder sb limit]
+  (letfn [(append! [^String s]
+            (let [room (- limit (.length sb))]
+              (if (> (count s) room)
+                (do (.append sb s 0 (int (max 0 room)))
+                    (throw (ex-info "scry render limit reached"
+                                    {::marker render-limit-reached})))
+                (.append sb s))))]
+    (proxy [Writer] []
+      (write
+        ([x]
+         (append! (cond
+                    (string? x) x
+                    (instance? CharSequence x) (str x)
+                    (integer? x) (str (char (int x)))
+                    :else (String. ^chars x))))
+        ([x off len]
+         (append! (cond
+                    (string? x) (subs x (int off) (+ (int off) (int len)))
+                    (instance? CharSequence x) (subs (str x)
+                                                     (int off)
+                                                     (+ (int off) (int len)))
+                    :else (String. ^chars x (int off) (int len))))))
+      (flush [])
+      (close []))))
+
+(defn- limit-reached?
+  [t]
+  (identical? render-limit-reached (::marker (ex-data t))))
+
+(defn render-value
+  "Render `x` like `pr-str`, bounded by `limits` (default `render-limits`).
+
+   Never throws: values whose printing fails (or overflows the stack) render as
+   `#<unprintable CLASS: ERROR-CLASS>`. Output beyond :max-value-chars is
+   truncated with a trailing `…`. When the current thread holds a leaked
+   print-method lock, nothing is printed and `#<unrendered CLASS ...>` is
+   returned instead of deadlocking."
+  ([x] (render-value x render-limits))
+  ([x limits]
+   (let [{:keys [print-length print-level max-value-chars]} (merge render-limits limits)]
+     (if (print-lock-poisoned?)
+       (str "#<unrendered " (class-name x) ": print-method lock unavailable>")
+       (let [sb (StringBuilder.)]
+         (try
+           (binding [*print-length* print-length
+                     *print-level* print-level
+                     *print-meta* false
+                     *print-dup* false
+                     *print-readably* true
+                     *out* (limited-writer sb max-value-chars)]
+             (pr x))
+           (str sb)
+           (catch Throwable t
+             (if (limit-reached? t)
+               (str sb "…")
+               (str "#<unprintable " (class-name x) ": " (class-name t) ">")))))))))
+
+(defn- safe-call
+  [f default]
+  (try (f) (catch Throwable _ default)))
+
+(defn- throwable-header
+  "Mirror `Throwable.toString`, rendering ex-data with `render-value` (or not
+   at all when `data?` is false)."
+  [^Throwable t limits data?]
+  (let [message (safe-call #(.getLocalizedMessage t) nil)
+        data (when (and data? (instance? clojure.lang.IExceptionInfo t))
+               (safe-call #(ex-data t) nil))]
+    (str (class-name t)
+         (when message (str ": " message))
+         (when data (str " " (render-value data limits))))))
+
+(defn- frames-in-common
+  [trace enclosing]
+  (loop [m (dec (count trace))
+         n (dec (count enclosing))
+         common 0]
+    (if (and (>= m 0) (>= n 0) (= (nth trace m) (nth enclosing n)))
+      (recur (dec m) (dec n) (inc common))
+      common)))
+
+(defn- render-throwable!
+  "Append a `printStackTrace`-shaped rendering of `t` to `sb`, bounded by
+   `limits`. `budget` is a volatile count of throwables still renderable."
+  [^StringBuilder sb ^Throwable t enclosing caption prefix
+   ^java.util.IdentityHashMap seen budget limits data?]
+  (let [{:keys [max-stack-frames max-stacktrace-chars]} limits
+        line! (fn [& parts]
+                (when (< (.length sb) max-stacktrace-chars)
+                  (.append sb (apply str parts))
+                  (.append sb "\n")))]
+    (cond
+      (.containsKey seen t)
+      (line! prefix caption "[CIRCULAR REFERENCE: " (class-name t) "]")
+
+      (<= @budget 0)
+      (line! prefix caption (class-name t) " [scry: further throwables omitted]")
+
+      :else
+      (let [_ (.put seen t true)
+            _ (vswap! budget dec)
+            trace (vec (safe-call #(.getStackTrace t) []))
+            common (frames-in-common trace enclosing)
+            unique (- (count trace) common)
+            shown (min unique max-stack-frames)]
+        (line! prefix caption (throwable-header t limits data?))
+        (doseq [frame (subvec trace 0 shown)]
+          (line! prefix "\tat " frame))
+        (when (< shown unique)
+          (line! prefix "\t... " (- unique shown) " frames omitted by scry"))
+        (when (pos? common)
+          (line! prefix "\t... " common " more"))
+        (doseq [s (safe-call #(vec (.getSuppressed t)) [])]
+          (render-throwable! sb s trace "Suppressed: " (str prefix "\t")
+                             seen budget limits data?))
+        (when-let [cause (safe-call #(.getCause t) nil)]
+          (render-throwable! sb cause trace "Caused by: " prefix
+                             seen budget limits data?))))))
+
+(defn- render-stacktrace
+  [^Throwable t limits data?]
+  (let [{:keys [max-stacktrace-chars max-throwables]} limits
+        sb (StringBuilder.)]
+    (render-throwable! sb t [] "" "" (java.util.IdentityHashMap.)
+                       (volatile! max-throwables) limits data?)
+    (if (> (.length sb) max-stacktrace-chars)
+      (str (subs (str sb) 0 max-stacktrace-chars) "…\n[scry: stacktrace truncated]\n")
+      (str sb))))
+
+(defn- minimal-stacktrace
+  "Last-resort rendering using only class names, messages, and frame strings."
   [^Throwable t]
-  (let [sw (StringWriter.)]
-    (.printStackTrace t (java.io.PrintWriter. sw))
-    (str sw)))
+  (try
+    (str (class-name t)
+         (when-let [m (safe-call #(.getMessage t) nil)] (str ": " m))
+         "\n"
+         (apply str (map #(str "\tat " % "\n")
+                         (take (:max-stack-frames render-limits)
+                               (safe-call #(.getStackTrace t) [])))))
+    (catch Throwable _
+      (class-name t))))
+
+(defn stacktrace-str
+  "Render a Throwable (with causes and suppressed throwables) to a string.
+
+   The shape follows `Throwable.printStackTrace`, but ex-data is rendered with
+   `render-value` and frames, throwables, and total size are bounded by
+   `render-limits`. Never throws: if rendering fails it falls back to rendering
+   without ex-data, then to class name, message, and frames only."
+  ([t] (stacktrace-str t render-limits))
+  ([^Throwable t limits]
+   (let [limits (merge render-limits limits)]
+     (try
+       (render-stacktrace t limits true)
+       (catch Throwable _
+         (try
+           (render-stacktrace t limits false)
+           (catch Throwable _
+             (minimal-stacktrace t))))))))
+
+;;; Assertion extraction
 
 (defn assertion
   "Extract the inspectable subset of a clojure.test assertion report map.
 
    `contexts` is the vector of active `testing` strings, outermost first. For
-   errors a rendered :stacktrace string is added."
+   :error events whose :actual is a Throwable, a bounded rendered :stacktrace
+   string (see `stacktrace-str`) is added. Passing `thrown?` assertions and
+   :fail events keep their Throwable :actual but get no :stacktrace."
   [m contexts]
   (let [base {:type (:type m)
               :message (:message m)
@@ -340,7 +557,8 @@
               :line (:line m)
               :contexts (vec contexts)}]
     (cond-> base
-      (instance? Throwable (:actual m))
+      (and (= :error (:type m))
+           (instance? Throwable (:actual m)))
       (assoc :stacktrace (stacktrace-str (:actual m))))))
 
 ;;; Report hook

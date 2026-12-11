@@ -14,6 +14,7 @@
    [scry.fixtures.colliding-a]
    [scry.fixtures.colliding-b]
    [scry.fixtures.erroring]
+   [scry.fixtures.exception-rendering]
    [scry.fixtures.failing]
    [scry.fixtures.incremental-cli]
    [scry.fixtures.mixed]
@@ -1219,6 +1220,39 @@
       (is (vector? (get-in assertion [:actual :trace])))
       (is (str/includes? (:stacktrace assertion)
                          "java.lang.ArithmeticException")))))
+
+(deftest run-cli-hostile-ex-data-result-files-test
+  ;; Errors with cyclic, unprintable, or huge ex-data still complete the run and
+  ;; publish readable result files whose :stacktrace is bounded; failing
+  ;; thrown-with-msg? assertions carry no :stacktrace.
+  (with-temp-dir [dir]
+    (let [outcome (run-cli-in dir (#'cli/normalize-exec-opts
+                                   {:namespaces ['scry.fixtures.exception-rendering]}))
+          read-entry (fn [var-name]
+                       (edn/read-string
+                        (slurp (io/file dir ".scry-results"
+                                        (str "scry.fixtures.exception-rendering__"
+                                             var-name ".edn")))))
+          stacktrace (fn [var-name]
+                       (-> (read-entry var-name) :assertions first :stacktrace))
+          max-length (+ (:max-string-length cli-results/default-sanitizer-limits) 64)]
+      (is (= :scry.cli/test-failure (:scry.cli/outcome-kind outcome)))
+      (is (= {:pass 1 :fail 1 :error 3 :unknown 0}
+             (get-in outcome [:summary :tests])))
+      (is (= ["scry.fixtures.exception-rendering__thrown-with-msg-fails.edn"
+              "scry.fixtures.exception-rendering__throws-cyclic-ex-data.edn"
+              "scry.fixtures.exception-rendering__throws-large-ex-data.edn"
+              "scry.fixtures.exception-rendering__throws-unprintable-ex-data.edn"]
+             (result-files dir)))
+      (is (not (contains? (-> (read-entry "thrown-with-msg-fails") :assertions first)
+                          :stacktrace)))
+      (doseq [[var-name message] [["throws-cyclic-ex-data" "boom"]
+                                  ["throws-unprintable-ex-data" "unprintable boom"]
+                                  ["throws-large-ex-data" "large boom"]]]
+        (let [st (stacktrace var-name)]
+          (is (str/starts-with? st (str "clojure.lang.ExceptionInfo: " message " "))
+              var-name)
+          (is (<= (count st) max-length) var-name))))))
 
 (deftest run-cli-mixed-fail-and-error-status-test
   ;; A test var with both failure and error assertions is treated as errored

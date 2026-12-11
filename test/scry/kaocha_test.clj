@@ -811,3 +811,31 @@
        (is (false? (:pass? inner-result)))
        (is (= 'scry.fixtures.failing/equality-fails
               (:var (first (:results inner-result)))))))))
+
+(deftest kaocha-exception-rendering-test
+  ;; The Kaocha adapter shares capture/assertion: only :error events render a
+  ;; :stacktrace, and hostile ex-data renders bounded without failing the run.
+  (when-kaocha-available
+   (let [callbacks (atom [])
+         result (kaocha-run {:config (suite-config [:unit] "scry\\.fixtures\\.exception-rendering")
+                             :progress-callback #(swap! callbacks conj %)})
+         entries (into {} (map (juxt :var identity)) @callbacks)
+         assertion (fn [var-name]
+                     (first (:assertions
+                             (get entries (symbol "scry.fixtures.exception-rendering" var-name)))))
+         max-length (+ (:max-stacktrace-chars @(requiring-resolve 'scry.capture/render-limits)) 64)]
+     (is (= {:pass 1 :fail 1 :error 3}
+            (select-keys (:summary result) [:pass :fail :error])))
+     (testing "passing thrown? and failing thrown-with-msg? have no stacktrace"
+       (is (= :pass (:type (assertion "thrown-assertion-passes"))))
+       (is (not (contains? (assertion "thrown-assertion-passes") :stacktrace)))
+       (is (= :fail (:type (assertion "thrown-with-msg-fails"))))
+       (is (not (contains? (assertion "thrown-with-msg-fails") :stacktrace))))
+     (testing "hostile ex-data renders bounded stacktraces"
+       (doseq [[var-name prefix] [["throws-cyclic-ex-data" "clojure.lang.ExceptionInfo: boom {:self #"]
+                                  ["throws-unprintable-ex-data" "clojure.lang.ExceptionInfo: unprintable boom #<unprintable "]
+                                  ["throws-large-ex-data" "clojure.lang.ExceptionInfo: large boom {:values [0 1 2"]]]
+         (let [st (:stacktrace (assertion var-name))]
+           (is (str/starts-with? st prefix) var-name)
+           (is (str/includes? st "\tat ") var-name)
+           (is (<= (count st) max-length) var-name)))))))

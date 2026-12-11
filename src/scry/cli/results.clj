@@ -1,7 +1,8 @@
 (ns scry.cli.results
   "Result-file naming, filesystem lifecycle, and EDN sanitization for the CLI."
   (:require
-   [clojure.java.io :as io]))
+   [clojure.java.io :as io]
+   [scry.capture :as capture]))
 
 (defn results-dir
   "Return the .scry-results directory for an IO boundary map containing :cwd."
@@ -209,7 +210,13 @@
   {:scry/non-edn-class (class-name value)
    :str (bounded-string
          (try
-           (str value)
+           ;; A toString that prints (e.g. via pr-str) must stay bounded and must
+           ;; not print at all once the print-method lock has been poisoned.
+           (if (capture/print-lock-poisoned?)
+             (str "#<unrendered " (class-name value) ">")
+             (binding [*print-length* (:print-length capture/render-limits)
+                       *print-level* (:print-level capture/render-limits)]
+               (str value)))
            (catch Throwable e
              (str "#<str failed: " (class-name e) ">")))
          opts)})

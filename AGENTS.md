@@ -265,6 +265,12 @@ Dependency boundary:
 - `scry.cli` is part of the core jar, but must not require `scry.kaocha` at namespace load time; Kaocha CLI mode uses dynamic loading and requires the optional adapter jar/alias.
 - Kaocha support belongs under `src-kaocha/` and is available only with the `:kaocha` alias.
 
+Bounded rendering of test values:
+
+- Test-supplied values (exception `ex-data`, assertion `:expected`/`:actual`) are never printed without limits. Use `scry.capture/render-value` and `scry.capture/stacktrace-str`, which apply `scry.capture/render-limits`, never throw, and skip printing when `scry.capture/print-lock-poisoned?` reports a leaked `print-method` read lock. Do not call `str`, `.toString`, `pr-str`, or `.printStackTrace` on user exceptions/values in reporting code. `ExceptionInfo.toString` prints all of its `ex-data`.
+- `:stacktrace` is added only for `:error` events (both core capture and the Kaocha adapter go through `scry.capture/assertion`).
+- `.scry-results/*.edn` serialization goes through the bounded, cycle-safe `scry.cli.results/edn-readable-data`.
+
 Nested in-process runner isolation:
 
 Each core `scry` run installs its own dynamically scoped capture context so that nested in-process runs do not pollute the enclosing result:

@@ -102,7 +102,7 @@ Public entry point for scry, an in-process test runner for AI agents.
 Function.
 
 Return the failure/error entry for fully-qualified test var symbol `var-sym`.
-<p><sub><a href="https://github.com/hugoduncan/scry/blob/master/src/scry/core.clj#L123-L129">Source</a></sub></p>
+<p><sub><a href="https://github.com/hugoduncan/scry/blob/master/src/scry/core.clj#L129-L135">Source</a></sub></p>
 
 ## <a name="scry.core/failures">`failures`</a>
 ``` clojure
@@ -116,7 +116,7 @@ Return failure/error entries of `result` (defaults to the last run).
    Prefers the compatibility :failures collection when present and otherwise
    filters canonical :results. Returns an empty vector when the selected result
    format omits both collections.
-<p><sub><a href="https://github.com/hugoduncan/scry/blob/master/src/scry/core.clj#L111-L121">Source</a></sub></p>
+<p><sub><a href="https://github.com/hugoduncan/scry/blob/master/src/scry/core.clj#L117-L127">Source</a></sub></p>
 
 ## <a name="scry.core/last-result">`last-result`</a>
 ``` clojure
@@ -125,7 +125,7 @@ Return failure/error entries of `result` (defaults to the last run).
 Function.
 
 Return the most recent run result, or nil if nothing has run.
-<p><sub><a href="https://github.com/hugoduncan/scry/blob/master/src/scry/core.clj#L102-L105">Source</a></sub></p>
+<p><sub><a href="https://github.com/hugoduncan/scry/blob/master/src/scry/core.clj#L108-L111">Source</a></sub></p>
 
 ## <a name="scry.core/output">`output`</a>
 ``` clojure
@@ -135,7 +135,7 @@ Return the most recent run result, or nil if nothing has run.
 Function.
 
 Return {:out s :err s} captured for failed test var `var-sym`, when present.
-<p><sub><a href="https://github.com/hugoduncan/scry/blob/master/src/scry/core.clj#L131-L136">Source</a></sub></p>
+<p><sub><a href="https://github.com/hugoduncan/scry/blob/master/src/scry/core.clj#L137-L142">Source</a></sub></p>
 
 ## <a name="scry.core/report-string">`report-string`</a>
 ``` clojure
@@ -145,7 +145,7 @@ Return {:out s :err s} captured for failed test var `var-sym`, when present.
 Function.
 
 Render a human/agent-readable report of `result` (defaults to last run).
-<p><sub><a href="https://github.com/hugoduncan/scry/blob/master/src/scry/core.clj#L162-L170">Source</a></sub></p>
+<p><sub><a href="https://github.com/hugoduncan/scry/blob/master/src/scry/core.clj#L168-L176">Source</a></sub></p>
 
 ## <a name="scry.core/run">`run`</a>
 ``` clojure
@@ -204,8 +204,14 @@ Run clojure.test tests in-process and return the inspectable result map.
         :out "captured stdout"
         :err "captured stderr"}
 
-   Error assertions also include `:stacktrace`. A compact suite-scope entry
-   looks like:
+   `:error` assertions whose `:actual` is a Throwable also include
+   `:stacktrace`, a bounded string in `printStackTrace` shape. Exception
+   ex-data in it is printed with small `*print-length*`/`*print-level*`
+   limits, frames, causes, and total length are capped, and a value whose
+   printing fails renders as an `#<unprintable ...>` placeholder, so a
+   test's data cannot hang or crash reporting. Passing `thrown?` assertions
+   and `:fail` events keep their Throwable `:actual` but have no
+   `:stacktrace`. A compact suite-scope entry looks like:
 
        {:var 'my.ns-test/a-test :ns 'my.ns-test :status :fail
         :assertion-summary {:pass 0 :fail 1 :error 0}}
@@ -233,7 +239,7 @@ Run clojure.test tests in-process and return the inspectable result map.
    If custom `:top-level-keys` omits both `:results` and `:failures`, helpers
    such as [`failures`](#scry.core/failures) return empty/nil values because there is no collection to
    inspect.
-<p><sub><a href="https://github.com/hugoduncan/scry/blob/master/src/scry/core.clj#L18-L100">Source</a></sub></p>
+<p><sub><a href="https://github.com/hugoduncan/scry/blob/master/src/scry/core.clj#L18-L106">Source</a></sub></p>
 
 -----
 # <a name="scry.kaocha">scry.kaocha</a>

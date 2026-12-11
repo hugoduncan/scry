@@ -2,10 +2,12 @@
   (:require
    [clojure.string :as str]
    [clojure.test :refer [deftest is testing]]
+   [scry.capture :as capture]
    [scry.clojure-test :as ct]
    [scry.core :as scry]
    [scry.fixtures.asserting-fixtures]
    [scry.fixtures.erroring]
+   [scry.fixtures.exception-rendering]
    [scry.fixtures.failing]
    [scry.fixtures.fixtured]
    [scry.fixtures.mixed]
@@ -101,7 +103,66 @@
       (is (= :error (:type assertion)))
       (is (instance? ArithmeticException (:actual assertion)))
       (is (string? (:stacktrace assertion)))
-      (is (re-find #"Divide by zero" (:stacktrace assertion))))))
+      (is (str/starts-with? (:stacktrace assertion)
+                            "java.lang.ArithmeticException: Divide by zero\n"))
+      (is (str/includes? (:stacktrace assertion)
+                         "\tat scry.fixtures.erroring$fn__")
+          "frames from the throwing test are rendered"))))
+
+(def ^:private max-stacktrace-length
+  (+ (:max-stacktrace-chars capture/render-limits) 64))
+
+(defn- entry-for
+  [result var-sym]
+  (->> (:results result)
+       (filter #(= var-sym (:var %)))
+       first))
+
+(deftest exception-rendering-test
+  ;; Stacktraces are rendered only for :error events, and rendering hostile
+  ;; ex-data (cyclic, unprintable, huge) is bounded and cannot fail the run.
+  (let [result (ct/run {:namespaces ['scry.fixtures.exception-rendering]})
+        stacktrace (fn [var-sym]
+                     (-> (entry-for result var-sym) :assertions first :stacktrace))]
+    (testing "the run completes with every var reported"
+      (is (= 5 (get-in result [:summary :var-count])))
+      (is (= 3 (get-in result [:summary :error]))))
+    (testing "a passing thrown? assertion has no stacktrace"
+      (let [entry (entry-for result 'scry.fixtures.exception-rendering/thrown-assertion-passes)
+            assertion (first (:assertions entry))]
+        (is (= :pass (:status entry)))
+        (is (instance? clojure.lang.ExceptionInfo (:actual assertion)))
+        (is (not (contains? assertion :stacktrace)))))
+    (testing "a :fail event with a Throwable actual has no stacktrace"
+      (let [entry (entry-for result 'scry.fixtures.exception-rendering/thrown-with-msg-fails)
+            assertion (first (:assertions entry))]
+        (is (= :fail (:status entry)))
+        (is (instance? clojure.lang.ExceptionInfo (:actual assertion)))
+        (is (not (contains? assertion :stacktrace)))))
+    (testing "cyclic ex-data renders a bounded stacktrace"
+      (let [st (stacktrace 'scry.fixtures.exception-rendering/throws-cyclic-ex-data)]
+        (is (str/starts-with? st "clojure.lang.ExceptionInfo: boom {:self #"))
+        (is (str/includes? st "\tat "))
+        (is (<= (count st) max-stacktrace-length))))
+    (testing "ex-data whose print-method throws falls back to a placeholder"
+      (let [st (stacktrace 'scry.fixtures.exception-rendering/throws-unprintable-ex-data)]
+        (is (str/starts-with?
+             st
+             (str "clojure.lang.ExceptionInfo: unprintable boom "
+                  "#<unprintable clojure.lang.PersistentArrayMap: "
+                  "java.lang.RuntimeException>\n")))
+        (is (str/includes? st "\tat "))))
+    (testing "large ex-data is truncated by *print-length*"
+      (let [st (stacktrace 'scry.fixtures.exception-rendering/throws-large-ex-data)]
+        (is (str/starts-with?
+             st
+             "clojure.lang.ExceptionInfo: large boom {:values [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 ...]}\n"))
+        (is (<= (count st) max-stacktrace-length))))
+    (testing "report-string renders :actual exceptions with bounded data"
+      (let [report (scry/report-string result)]
+        (is (str/includes? report "large boom"))
+        (is (not (str/includes? report " 99999")))
+        (is (< (count report) (* 6 max-stacktrace-length)))))))
 
 (deftest captures-output-for-single-var-only-test
   ;; stdout/stderr is included by default for single-var scope but omitted from

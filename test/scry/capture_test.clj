@@ -121,3 +121,80 @@
   (testing "summary-line formatting"
     (is (= "3 tests, 1 pass, 1 fail, 1 error"
            (cap/summary-line {:summary {:test 3 :pass 1 :fail 1 :error 1}})))))
+
+(deftest assertion-stacktrace-only-for-errors-test
+  ;; Only :error events get a rendered :stacktrace; the Throwable :actual of
+  ;; :pass and :fail events is kept but never rendered.
+  (let [e (ex-info "x" {:k 1})]
+    (is (not (contains? (cap/assertion {:type :pass :actual e} []) :stacktrace)))
+    (is (not (contains? (cap/assertion {:type :fail :actual e} []) :stacktrace)))
+    (is (str/starts-with? (:stacktrace (cap/assertion {:type :error :actual e} []))
+                          "clojure.lang.ExceptionInfo: x {:k 1}\n"))))
+
+(deftype Unprintable [])
+
+(defmethod print-method Unprintable
+  [_ _]
+  (throw (IllegalStateException. "unprintable")))
+
+(deftest render-value-bounds-test
+  ;; render-value applies print limits, truncates long output, and never throws.
+  (testing "print-length and print-level"
+    (is (= "[0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 ...]"
+           (cap/render-value (vec (range 1000)))))
+    (is (= "[[[[[[#]]]]]]"
+           (cap/render-value [[[[[[[1]]]]]]]))))
+  (testing "long output is truncated"
+    (let [s (cap/render-value (apply str (repeat 10000 "x")))]
+      (is (= (inc (:max-value-chars cap/render-limits)) (count s)))
+      (is (str/ends-with? s "…"))))
+  (testing "a cyclic value renders within limits"
+    (let [a (atom nil)]
+      (reset! a {:self a})
+      (is (<= (count (cap/render-value a)) (:max-value-chars cap/render-limits)))))
+  (testing "a value whose printing fails renders a placeholder"
+    (is (= "#<unprintable scry.capture_test.Unprintable: java.lang.IllegalStateException>"
+           (cap/render-value (->Unprintable))))))
+
+(deftest stacktrace-str-renders-causes-test
+  ;; Causes keep the printStackTrace shape: caption, header, unique frames, and
+  ;; a count of frames shared with the enclosing trace.
+  (let [st (cap/stacktrace-str
+            (ex-info "outer" {:a 1} (ArithmeticException. "Divide by zero")))]
+    (is (str/starts-with? st "clojure.lang.ExceptionInfo: outer {:a 1}\n\tat "))
+    (is (re-find #"\nCaused by: java.lang.ArithmeticException: Divide by zero\n\t\.\.\. \d+ more\n"
+                 st))))
+
+(deftest stacktrace-str-bounds-cause-chains-test
+  ;; Long or circular cause chains are bounded by :max-throwables.
+  (let [chain (reduce (fn [cause i] (RuntimeException. (str "level " i) cause))
+                      (RuntimeException. "root")
+                      (range 50))
+        st (cap/stacktrace-str chain)]
+    (is (= (:max-throwables cap/render-limits)
+           (count (re-seq #"(?m)^(?:Caused by: )?java.lang.RuntimeException: level" st))))
+    (is (str/includes? st "[scry: further throwables omitted]"))))
+
+(deftest leaked-print-lock-skips-printing-test
+  ;; With a leaked print-method read lock on the current thread, printing an
+  ;; uncached dispatch type would deadlock. render-value and stacktrace-str
+  ;; detect the leak and render without calling print-method. The test holds a
+  ;; real read lock; its data uses already-cached types, so a broken guard
+  ;; shows up as an assertion failure rather than a hang.
+  (let [lock (.get (doto (.getDeclaredField clojure.lang.MultiFn "rw")
+                     (.setAccessible true))
+                   print-method)
+        read-lock (.readLock ^java.util.concurrent.locks.ReentrantReadWriteLock lock)]
+    (is (false? (cap/print-lock-poisoned?)))
+    (.lock read-lock)
+    (try
+      (is (true? (cap/print-lock-poisoned?)))
+      (is (= "#<unrendered clojure.lang.PersistentArrayMap: print-method lock unavailable>"
+             (cap/render-value {:a 1})))
+      (is (str/starts-with?
+           (cap/stacktrace-str (ex-info "held" {:a 1}))
+           (str "clojure.lang.ExceptionInfo: held "
+                "#<unrendered clojure.lang.PersistentArrayMap: print-method lock unavailable>\n\tat ")))
+      (finally
+        (.unlock read-lock)))
+    (is (false? (cap/print-lock-poisoned?)))))

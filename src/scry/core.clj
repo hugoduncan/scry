@@ -66,8 +66,14 @@
         :out \"captured stdout\"
         :err \"captured stderr\"}
 
-   Error assertions also include `:stacktrace`. A compact suite-scope entry
-   looks like:
+   `:error` assertions whose `:actual` is a Throwable also include
+   `:stacktrace`, a bounded string in `printStackTrace` shape. Exception
+   ex-data in it is printed with small `*print-length*`/`*print-level*`
+   limits, frames, causes, and total length are capped, and a value whose
+   printing fails renders as an `#<unprintable ...>` placeholder, so a
+   test's data cannot hang or crash reporting. Passing `thrown?` assertions
+   and `:fail` events keep their Throwable `:actual` but have no
+   `:stacktrace`. A compact suite-scope entry looks like:
 
        {:var 'my.ns-test/a-test :ns 'my.ns-test :status :fail
         :assertion-summary {:pass 0 :fail 1 :error 0}}
@@ -143,8 +149,8 @@
                  (when (seq contexts) (str (str/join " / " contexts) " — "))
                  (or message "")
                  " (" file ":" line ")")
-            (str "    expected: " (pr-str expected))
-            (str "    actual:   " (pr-str actual))]
+            (str "    expected: " (capture/render-value expected))
+            (str "    actual:   " (capture/render-value actual))]
      stacktrace (conj (str "    stacktrace:\n"
                            (->> (str/split-lines stacktrace)
                                 (map #(str "      " %))
